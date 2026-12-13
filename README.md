@@ -1,4 +1,4 @@
-# Catbox Batch Manager v3.0.0
+# Catbox Batch Manager v3.1.0
 
 面向 SillyTavern 角色卡插图的 Windows 批量上传与分类管理工具。Go 标准库 + 内嵌 HTML 界面，无 Python、Node.js 或额外运行时依赖。
 
@@ -24,6 +24,19 @@
 
 分类来自图片直接所在的文件夹，不依赖文件名。同一角色目录内同名分类合并；不同角色总目录分别保存任务。只扫描图片文件，不跟随符号链接。请避免分类名包含花括号、冒号、换行（会干扰酒馆宏格式）。
 
+## 输出格式（v3.1）
+
+在「图链输出格式」下拉框选择以下任意格式，结果预览、表格结果、复制当前格式及复制选中图片都会同步切换，无需重新上传。双击表格行可复制该行的当前格式；点击图链文字仍会打开原图。预览和批量复制可选择全部成功图片、当前分类或选中图片。
+
+| 格式 | 示例 |
+|---|---|
+| 仅图链 | `https://files.catbox.moe/abc123.png` |
+| 仅图片 ID | `abc123` |
+| 分类 + 图链 | `平时 https://files.catbox.moe/abc123.png` |
+| 分类 + ID | `平时abc123` |
+
+ID 保留 Catbox 返回的完整字母数字标识，不含域名或扩展名。分类与图链之间使用一个空格，分类与 ID 直接拼接。
+
 ## 导出
 
 | 文件 | 内容 |
@@ -36,6 +49,9 @@
 | mapping.csv | UTF-8 BOM CSV，便于 Excel 查看 |
 | mapping.txt | 原文件名与图链 |
 | links.txt | 全部成功图链 |
+| ids.txt | 仅图片 ID |
+| category_links.txt | 每行分类 + 完整图链 |
+| category_ids.txt | 每行分类 + ID |
 
 JSON 是通用映射格式，未针对现有第三方插图插件的导入 schema 定制。宏仍需配合对应标识与图链映射使用。
 
@@ -58,6 +74,6 @@ go test ./...
 go build -trimpath -ldflags="-s -w -H=windowsgui" -o CatboxBatchManager.exe .
 ```
 
-GitHub Actions 会在 main/master 推送、PR 或手动运行时构建 Windows x64 EXE。打 `v3.0.0` 标签会同时发布到 Releases。下载 Actions artifact 后解压即可运行。
+GitHub Actions 会在 main/master 推送、PR 或手动运行时构建 Windows x64 EXE。打 `v3.1.0` 标签会同时发布到 Releases。下载 Actions artifact 后解压即可运行。
 
 官方 API：[catbox.moe/tools.php](https://catbox.moe/tools.php)
