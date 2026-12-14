@@ -1,4 +1,4 @@
-# Catbox Batch Manager v3.2.0
+# Catbox Batch Manager v3.3.0
 
 面向 SillyTavern 角色卡插图的 Windows 批量上传与分类管理工具。Go 标准库 + 内嵌 HTML 界面，无 Python、Node.js 或额外运行时依赖。
 
@@ -31,7 +31,7 @@
 - 多选图片、目录及嵌套子目录均可导入；每张图片仍取直接父文件夹名作为分类。同一任务根目录内的后续拖拽追加，重复文件自动去重；超出当前根目录的拖拽建立新任务，原任务记录保留。不同磁盘的路径请分批导入。
 - 与 v3.1 使用相同的本地记录目录；相同任务根目录下已上传的文件自动复用历史结果。部分导入不会删除该根目录未选中的历史记录。
 
-## 输出格式（v3.1）
+## 输出格式（v3.3）
 
 在「图链输出格式」下拉框选择以下任意格式，结果预览、表格结果、复制当前格式及复制选中图片都会同步切换，无需重新上传。双击表格行可复制该行的当前格式；点击图链文字仍会打开原图。预览和批量复制可选择全部成功图片、当前分类或选中图片。
 
@@ -41,6 +41,9 @@
 | 仅图片 ID | `abc123` |
 | 分类 + 图链 | `平时 https://files.catbox.moe/abc123.png` |
 | 分类 + ID | `平时abc123` |
+| 仅分类名称 | `平时` |
+
+仅分类名称模式按首次出现顺序去重，每个成功上传的分类只输出一行；可沿用全部成功图片、当前分类或选中图片的范围，无需重新上传。导出时新增 `category_names.txt`（共 12 个文件）。
 
 ID 保留 Catbox 返回的完整字母数字标识，不含域名或扩展名。分类与图链之间使用一个空格，分类与 ID 直接拼接。
 
@@ -59,6 +62,7 @@ ID 保留 Catbox 返回的完整字母数字标识，不含域名或扩展名。
 | ids.txt | 仅图片 ID |
 | category_links.txt | 每行分类 + 完整图链 |
 | category_ids.txt | 每行分类 + ID |
+| category_names.txt | 仅成功图片的分类名称，每类一行、去重 |
 
 JSON 是通用映射格式，未针对现有第三方插图插件的导入 schema 定制。宏仍需配合对应标识与图链映射使用。
 
@@ -81,6 +85,6 @@ go test ./...
 go build -trimpath -ldflags="-s -w -H=windowsgui" -o CatboxBatchManager.exe .
 ```
 
-GitHub Actions 会在 main/master 推送、PR 或手动运行时构建 Windows x64 EXE。打 `v3.2.0` 标签会同时发布到 Releases。下载 Actions artifact 后解压即可运行。
+GitHub Actions 会在 main/master 推送、PR 或手动运行时构建 Windows x64 EXE。打版本标签（如 `v3.3.0`）会同时发布到 Releases。下载 Actions artifact 后解压即可运行。
 
 官方 API：[catbox.moe/tools.php](https://catbox.moe/tools.php)
