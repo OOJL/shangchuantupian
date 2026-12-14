@@ -12,6 +12,7 @@ import (
 )
 
 type NetworkOptions struct {
+	Engine        string `json:"engine"`
 	Mode          string `json:"mode"`
 	Proxy         string `json:"proxy"`
 	Compatibility bool   `json:"compatibility"`
@@ -117,6 +118,9 @@ func networkClient(opts NetworkOptions, api string) (*http.Client, string, error
 		t.Proxy = http.ProxyURL(p)
 		label = "\u624b\u52a8\u6307\u5b9a\u4ee3\u7406 (" + p.Scheme + ")"
 	case "env":
+	case "direct":
+		t.Proxy = nil
+		label = "系统路由（不使用 HTTP/SOCKS 代理）"
 	default:
 		return nil, "", errors.New("\u672a\u77e5\u7f51\u7edc\u6a21\u5f0f")
 	}

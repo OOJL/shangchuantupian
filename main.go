@@ -30,7 +30,7 @@ import (
 var assets embed.FS
 
 const endpoint = "https://catbox.moe/user/api.php"
-const version = "3.4.3"
+const version = "3.5.0"
 const maxFile = 200_000_000
 
 var linkRE = regexp.MustCompile(`^https://files\.catbox\.moe/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$`)
@@ -61,6 +61,7 @@ type App struct {
 	message      string
 	api          string
 	client       *http.Client
+	uploadEngine uploadFunc
 	networkLabel string
 	gate         rateGate
 	stop         chan struct{}

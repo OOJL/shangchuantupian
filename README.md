@@ -1,11 +1,14 @@
-# Catbox Batch Manager v3.4.3
+# Catbox Batch Manager v3.5.0
 
-Windows x64 batch image uploader and category manager, based on OOJL/shangchuantupian v3.3.0. Go 1.23+, standard library only. No additional runtime required for the EXE.
+Windows x64 batch image uploader and category manager, based on OOJL/shangchuantupian v3.3.0. Go 1.23+, standard library only. The new default uploader calls the curl.exe installed in the Windows system directory (Windows 10/11); the old Go engine is available for manual comparison. No separately installed language runtime is needed.
 
 ## Changes
 
-- Added a user-selectable network mode: Windows manual system proxy, Go environment proxy/direct connection, or an explicitly specified trusted HTTP/HTTPS/SOCKS5 proxy. Windows PAC/WPAD and browser-specific proxy extensions are not interpreted. The selected mode is shown in the UI. Optional HTTP/1.1 mode disables connection reuse; default enabled. No automatic alternate-route retries.
-- Multipart uploads use the original filename and MIME type inferred from its extension. Failure diagnostics include HTTP protocol, declared request and response lengths, whether Go completed writing the request, and whether a connection was reused. This tests request compatibility; it does not prove Catbox received or stored an ambiguous upload.
+- New default cURL upload engine: each request invokes the system cURL executable directly using the documented Catbox multipart API. No shell commands, automatic engine/route switching, or disabled TLS verification. The Userhash is passed through stdin as a literal form field, never in command-line arguments or persisted files.
+- The first image in each cURL run is a single-request probe. Only a successful response opens the configured concurrency. HTTP 200 with no valid URL, interrupted transfer, or other ambiguous response pauses the queue immediately; only in-flight requests finish. No automatic resend of ambiguous files. Definite 429 responses still use the existing bounded retry policy and shared Retry-After deadlines.
+- cURL failure diagnostics show exit code, HTTP status and protocol, bytes sent/received and elapsed time. An HTTP status alone does not establish that the file was stored. Raw response headers and child stderr are not persisted.
+- Network modes: environment proxy/system routing (including TUN), Windows manual system proxy, explicit trusted HTTP/HTTPS/SOCKS5 proxy, or no application-level proxy. PAC/WPAD and browser-specific proxy extensions are not resolved. HTTP/1.1 compatibility is optional and off by default; cURL uses a separate process per request.
+- Go remains a manually selected comparison engine with its v3.4.3 behavior and bounded cooldowns. No silent fallback.
 
 - Shared request-start interval, 0-10 seconds (default 1 second), for all workers.
 - Empty or invalid successful HTTP responses, network interruptions and 5xx responses become `uncertain`. They are NOT automatically resent. Review the Catbox account before explicitly enabling retry of these records for the next run.
@@ -20,7 +23,7 @@ Windows x64 batch image uploader and category manager, based on OOJL/shangchuant
 
 1. Close the previous program, then launch the new EXE as a normal Windows user.
 2. Enter the same Catbox Userhash. Select or drag in the same directory, and scan/recover. Existing records in `%APPDATA%\CatboxBatchManager\projects` are reused when file sizes and modification times match.
-3. Start with one worker and a 1-2 second interval if the service has been unstable. The default cooldown is 5 seconds; use a longer base if transient errors persist. Already successful uploads are skipped. Changing the base does not cancel any cooldown already in effect.
+3. Select the default system cURL engine. For sing-box TUN, start with environment proxy/system routing and one worker, a one-second interval, and HTTP/1.1 compatibility unchecked. If you use a local HTTP/SOCKS5 inbound, explicitly select the configured trusted proxy instead. Test one new pending picture first. Already successful uploads are skipped.
 4. When an upload is uncertain, review the Catbox account. If the file was not received, select the record(s), check the retry confirmation, and upload again. Do not resubmit files that already reached Catbox.
 
 Catbox file links are public. The userhash is held in memory, not written to task JSON or export files. The local UI listens only on localhost and requires the per-session token. Follow Catbox usage rules and server retry instructions.
@@ -32,4 +35,4 @@ go test ./...
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w -H=windowsgui' -o CatboxBatchManager.exe .
 ```
 
-On Windows, `build-windows.bat` performs the tests and builds the executable. The supplied EXE is unsigned. The source was reconstructed from the v3.3.0 repository files because direct GitHub clone/download was unavailable in the build environment. Tested against local mock HTTP endpoints; no real Catbox uploads or native Windows GUI execution were performed.
+On Windows, `build-windows.bat` performs the tests and builds the executable. The supplied EXE is unsigned. The source was reconstructed from the v3.3.0 repository files because direct GitHub clone/download was unavailable in the build environment. The cURL engine is tested with actual Linux cURL subprocesses against local mock HTTP endpoints, including multipart upload, proxy routing, bounded queue admission, Retry-After, and empty responses. Windows x64 is cross-compiled; native Windows cURL and live Catbox behavior have not been verified.

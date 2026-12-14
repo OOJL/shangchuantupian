@@ -298,10 +298,26 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 		return errors.New("\u6ca1\u6709\u5f85\u4e0a\u4f20\u56fe\u7247")
 	}
 	var configured *http.Client
+	var engine uploadFunc
 	var networkLabel string
 	if len(network) > 0 && network[0] != nil {
+		opts := *network[0]
 		var err error
-		configured, networkLabel, err = networkClient(*network[0], a.api)
+		switch opts.Engine {
+		case "curl", "":
+			var c *curlEngine
+			c, networkLabel, err = newCurlEngine(opts, a.api)
+			if err == nil {
+				engine = c.upload
+			}
+		case "go":
+			configured, networkLabel, err = networkClient(opts, a.api)
+			if err == nil {
+				networkLabel = "Go / " + networkLabel
+			}
+		default:
+			err = errors.New("未知上传引擎")
+		}
 		if err != nil {
 			return err
 		}
@@ -318,6 +334,9 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 	if configured != nil {
 		a.client.CloseIdleConnections()
 		a.client = configured
+	}
+	a.uploadEngine = engine
+	if networkLabel != "" {
 		a.networkLabel = networkLabel
 	}
 	a.running = true
@@ -325,7 +344,7 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 	a.pauseReason = ""
 	a.stop = make(chan struct{})
 	a.consecutive = 0
-	a.recovering = a.gate.remaining() > 0
+	a.recovering = a.gate.remaining() > 0 || engine != nil
 	a.message = "\u4e0a\u4f20\u4e2d\uff1b\u6682\u505c\u4f1a\u7b49\u5f85\u5df2\u53d1\u51fa\u7684\u8bf7\u6c42\u5b8c\u6210"
 	root := a.p.Root
 	go a.run(root, jobs, hash, workers, time.Duration(interval)*time.Second, a.stop)
@@ -471,7 +490,7 @@ func (a *App) run(root string, jobs []*Item, hash string, workers int, interval 
 				j.probe = a.recovering
 				if j.probe {
 					waveOpen = false
-					a.message = "冷却结束，正在单张试传，成功后恢复并发"
+					a.message = "正在单张试传，成功后恢复并发"
 				}
 				it.Status, it.Error = "uploading", ""
 				if err := a.saveLocked(); err != nil {
@@ -492,7 +511,11 @@ func (a *App) run(root string, jobs []*Item, hash string, workers int, interval 
 					} else if fi.Size() != it.Size || fi.ModTime().UnixNano() != it.Mod {
 						r.err = errors.New("文件已修改，请重新扫描目录")
 					} else {
-						r.url, r.retryAfter, r.err = uploadOnce(a.client, a.api, path, hash)
+						if a.uploadEngine != nil {
+							r.url, r.retryAfter, r.err = a.uploadEngine(a.api, path, hash)
+						} else {
+							r.url, r.retryAfter, r.err = uploadOnce(a.client, a.api, path, hash)
+						}
 					}
 					r.finished = time.Now()
 					done <- r
