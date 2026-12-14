@@ -90,7 +90,7 @@ func TestAccountUploadResumeExports(t *testing.T) {
 			t.Fatal(it)
 		}
 	}
-	for _, name := range []string{"mapping.csv", "mapping.json", "mapping.txt", "links.txt", "ids.txt", "category_links.txt", "category_ids.txt", "grouped_links.txt", "sillytavern_macros.txt", "categories.json", "illustration_mapping.json"} {
+	for _, name := range []string{"mapping.csv", "mapping.json", "mapping.txt", "links.txt", "ids.txt", "category_links.txt", "category_ids.txt", "category_names.txt", "grouped_links.txt", "sillytavern_macros.txt", "categories.json", "illustration_mapping.json"} {
 		b, e := os.ReadFile(filepath.Join(root, "_catbox_exports", name))
 		if e != nil || len(b) == 0 || strings.Contains(string(b), "secret-hash") {
 			t.Fatalf("bad export %s: %v", name, e)
@@ -303,5 +303,28 @@ func TestQuotedRootAndFileOnly(t *testing.T) {
 	}
 	if len(a.p.Items) != 2 {
 		t.Fatal("quoted root failed")
+	}
+}
+
+func TestCategoryOnlyOutput(t *testing.T) {
+	p := Project{Items: []*Item{
+		{Category: "日常", URL: "https://files.catbox.moe/abc123.png", Status: "done"},
+		{Category: "微笑", URL: "https://files.catbox.moe/def456.png", Status: "done"},
+		{Category: "日常", URL: "https://files.catbox.moe/ghi789.png", Status: "done"},
+		{Category: "日常", URL: "https://files.catbox.moe/abc123.png", Status: "done"},
+		{Category: "失败", URL: "https://files.catbox.moe/jkl012.png", Status: "failed"},
+		{Category: "待处理", Status: "pending"},
+		{Category: "无效", URL: "https://example.com/foo.png", Status: "done"},
+	}}
+	_, _, texts := results(p)
+	if got, want := texts["category_names.txt"], "日常\n微笑\n"; got != want {
+		t.Fatalf("category_names.txt = %q, want %q", got, want)
+	}
+	if got := strings.Count(texts["category_ids.txt"], "\n"); got != 4 {
+		t.Fatalf("existing output changed: %d", got)
+	}
+	_, _, empty := results(Project{})
+	if got := empty["category_names.txt"]; got != "" {
+		t.Fatal(got)
 	}
 }
