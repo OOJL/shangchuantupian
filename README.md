@@ -1,8 +1,11 @@
-# Catbox Batch Manager v3.4.2
+# Catbox Batch Manager v3.4.3
 
 Windows x64 batch image uploader and category manager, based on OOJL/shangchuantupian v3.3.0. Go 1.23+, standard library only. No additional runtime required for the EXE.
 
 ## Changes
+
+- Added a user-selectable network mode: Windows manual system proxy, Go environment proxy/direct connection, or an explicitly specified trusted HTTP/HTTPS/SOCKS5 proxy. Windows PAC/WPAD and browser-specific proxy extensions are not interpreted. The selected mode is shown in the UI. Optional HTTP/1.1 mode disables connection reuse; default enabled. No automatic alternate-route retries.
+- Multipart uploads use the original filename and MIME type inferred from its extension. Failure diagnostics include HTTP protocol, declared request and response lengths, whether Go completed writing the request, and whether a connection was reused. This tests request compatibility; it does not prove Catbox received or stored an ambiguous upload.
 
 - Shared request-start interval, 0-10 seconds (default 1 second), for all workers.
 - Empty or invalid successful HTTP responses, network interruptions and 5xx responses become `uncertain`. They are NOT automatically resent. Review the Catbox account before explicitly enabling retry of these records for the next run.

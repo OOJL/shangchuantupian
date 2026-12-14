@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -137,7 +141,21 @@ func uploadOnce(client *http.Client, api, path, hash string) (string, time.Durat
 	if e = w.WriteField("userhash", hash); e != nil {
 		return "", 0, e
 	}
-	if _, e = w.CreateFormFile("fileToUpload", "image"+strings.ToLower(filepath.Ext(path))); e != nil {
+	filename := strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return '_'
+		}
+		return r
+	}, filepath.Base(path))
+	filename = strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(filename)
+	part := make(textproto.MIMEHeader)
+	part.Set("Content-Disposition", `form-data; name="fileToUpload"; filename="`+filename+`"`)
+	contentType := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	part.Set("Content-Type", contentType)
+	if _, e = w.CreatePart(part); e != nil {
 		return "", 0, e
 	}
 	head := append([]byte(nil), prefix.Bytes()...)
@@ -153,6 +171,9 @@ func uploadOnce(client *http.Client, api, path, hash string) (string, time.Durat
 	req.ContentLength = int64(len(head)+len(tail)) + info.Size()
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("User-Agent", "CatboxBatchManager/"+version)
+	var written, reused atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) { written.Store(i.Err == nil) }, GotConn: func(i httptrace.GotConnInfo) { reused.Store(i.Reused) }}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	started := time.Now()
 	resp, e := client.Do(req)
 	if e != nil {
@@ -183,7 +204,7 @@ func uploadOnce(client *http.Client, api, path, hash string) (string, time.Durat
 	if s == "" {
 		s = "\u7a7a\u54cd\u5e94"
 	}
-	details := fmt.Sprintf("HTTP %d; \u54cd\u5e94 %d \u5b57\u8282; \u8017\u65f6 %s; %s", resp.StatusCode, len(b), elapsed, s)
+	details := fmt.Sprintf("HTTP %d; \u54cd\u5e94 %d \u5b57\u8282; \u8017\u65f6 %s; %s", resp.StatusCode, len(b), elapsed, s) + requestDetails(resp, written.Load(), reused.Load(), req.ContentLength)
 	if resp.StatusCode == 429 {
 		d := retryAfter(resp, 5*time.Second)
 		return "", d, &uploadIssue{message: details + "; \u8bf7\u6c42\u9891\u7387\u9650\u5236", transient: true, retryAfter: d}
@@ -222,7 +243,7 @@ func (a *App) start(hash string, workers int, paths []string) error {
 func (a *App) startWithOptions(hash string, workers int, paths []string, interval int, retryUncertain bool) error {
 	return a.startConfigured(hash, workers, paths, interval, retryUncertain, nil)
 }
-func (a *App) startConfigured(hash string, workers int, paths []string, interval int, retryUncertain bool, cooldownBase *int) error {
+func (a *App) startConfigured(hash string, workers int, paths []string, interval int, retryUncertain bool, cooldownBase *int, network ...*NetworkOptions) error {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
 		return errors.New("\u5fc5\u987b\u586b\u5199\u8d26\u6237 Userhash\uff0c\u4e0d\u5141\u8bb8\u533f\u540d\u4e0a\u4f20")
@@ -276,6 +297,15 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 		}
 		return errors.New("\u6ca1\u6709\u5f85\u4e0a\u4f20\u56fe\u7247")
 	}
+	var configured *http.Client
+	var networkLabel string
+	if len(network) > 0 && network[0] != nil {
+		var err error
+		configured, networkLabel, err = networkClient(*network[0], a.api)
+		if err != nil {
+			return err
+		}
+	}
 	prev := a.p.Account
 	a.p.Account = fingerprint(hash)
 	if e := a.saveLocked(); e != nil {
@@ -284,6 +314,11 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 	}
 	if cooldownBase != nil {
 		a.cooldownBase = time.Duration(*cooldownBase) * time.Second
+	}
+	if configured != nil {
+		a.client.CloseIdleConnections()
+		a.client = configured
+		a.networkLabel = networkLabel
 	}
 	a.running = true
 	a.pause = false

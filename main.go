@@ -30,7 +30,7 @@ import (
 var assets embed.FS
 
 const endpoint = "https://catbox.moe/user/api.php"
-const version = "3.4.2"
+const version = "3.4.3"
 const maxFile = 200_000_000
 
 var linkRE = regexp.MustCompile(`^https://files\.catbox\.moe/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$`)
@@ -52,20 +52,21 @@ type Project struct {
 	Items   []*Item `json:"items"`
 }
 type App struct {
-	mu          sync.Mutex
-	data        string
-	p           Project
-	history     map[string]*Item
-	running     bool
-	pause       bool
-	message     string
-	api         string
-	client      *http.Client
-	gate        rateGate
-	stop        chan struct{}
-	pauseReason string
-	consecutive int
-	recovering  bool
+	mu           sync.Mutex
+	data         string
+	p            Project
+	history      map[string]*Item
+	running      bool
+	pause        bool
+	message      string
+	api          string
+	client       *http.Client
+	networkLabel string
+	gate         rateGate
+	stop         chan struct{}
+	pauseReason  string
+	consecutive  int
+	recovering   bool
 	// Local transient-error cooldown; configurable before a run.
 	cooldownBase time.Duration
 }
@@ -429,7 +430,7 @@ func (a *App) snapshot() map[string]any {
 	for _, it := range a.p.Items {
 		items = append(items, *it)
 	}
-	return map[string]any{"root": a.p.Root, "items": items, "running": a.running, "pausing": a.pause, "message": a.message, "bound": a.p.Account != "", "version": version, "cooldown_seconds": a.gate.remaining(), "consecutive_errors": a.consecutive, "recovering": a.recovering, "server_cooldown_seconds": a.gate.serverRemaining()}
+	return map[string]any{"root": a.p.Root, "items": items, "running": a.running, "pausing": a.pause, "message": a.message, "bound": a.p.Account != "", "version": version, "cooldown_seconds": a.gate.remaining(), "consecutive_errors": a.consecutive, "recovering": a.recovering, "server_cooldown_seconds": a.gate.serverRemaining(), "network_label": a.networkLabel}
 }
 func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -509,13 +510,14 @@ func makeHandler(a *App, host, token string, quit func(), last *atomic.Int64) ht
 				Interval       *int
 				RetryUncertain bool
 				CooldownBase   *int
+				Network        *NetworkOptions
 			}
 			if e = decode(w, r, &q); e == nil {
 				interval := 1
 				if q.Interval != nil {
 					interval = *q.Interval
 				}
-				e = a.startConfigured(q.Hash, q.Workers, q.Paths, interval, q.RetryUncertain, q.CooldownBase)
+				e = a.startConfigured(q.Hash, q.Workers, q.Paths, interval, q.RetryUncertain, q.CooldownBase, q.Network)
 			}
 		case "/api/pause":
 			a.mu.Lock()
