@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-var errPaused = errors.New("upload paused")
-
 type uploadIssue struct {
 	message    string
 	uncertain  bool
@@ -28,9 +26,10 @@ type uploadIssue struct {
 func (e *uploadIssue) Error() string { return e.message }
 
 type rateGate struct {
-	mu    sync.Mutex
-	until time.Time
-	next  time.Time
+	mu          sync.Mutex
+	until       time.Time
+	next        time.Time
+	serverUntil time.Time
 }
 
 func (g *rateGate) remaining() int {
@@ -42,53 +41,43 @@ func (g *rateGate) remaining() int {
 	}
 	return int((d + time.Second - 1) / time.Second)
 }
-func (g *rateGate) delay(d time.Duration) {
-	if d <= 0 {
-		return
-	}
+func (g *rateGate) serverRemaining() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	next := time.Now().Add(d)
-	if next.After(g.until) {
-		g.until = next
+	d := time.Until(g.serverUntil)
+	if d <= 0 {
+		return 0
+	}
+	return int((d + time.Second - 1) / time.Second)
+}
+
+// Record the response's absolute deadline once. Never add a delay to a
+// previous deadline, and never replay an already-processed response.
+func (g *rateGate) observeDeadline(deadline time.Time, server bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if server && deadline.After(g.serverUntil) {
+		g.serverUntil = deadline
+	}
+	if deadline.After(g.until) {
+		g.until = deadline
 	}
 }
-func (g *rateGate) acquire(stop <-chan struct{}, interval time.Duration) error {
-	for {
-		select {
-		case <-stop:
-			return errPaused
-		default:
-		}
-		g.mu.Lock()
-		now := time.Now()
-		deadline := g.until
-		if g.next.After(deadline) {
-			deadline = g.next
-		}
-		d := deadline.Sub(now)
-		if d <= 0 {
-			g.next = now.Add(interval)
-			g.mu.Unlock()
-			select {
-			case <-stop:
-				return errPaused
-			default:
-				return nil
-			}
-		}
-		g.mu.Unlock()
-		if d > 120*time.Second {
-			return &uploadIssue{message: fmt.Sprintf("\u9650\u6d41\u51b7\u5374\u4e2d\uff0c\u8bf7\u81f3\u5c11\u7b49\u5f85 %s", d.Round(time.Second)), transient: true, stop: true}
-		}
-		timer := time.NewTimer(d)
-		select {
-		case <-stop:
-			timer.Stop()
-			return errPaused
-		case <-timer.C:
-		}
+
+// Called by the single queue scheduler only when it has an available slot.
+func (g *rateGate) reserve(interval time.Duration) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	deadline := g.until
+	if g.next.After(deadline) {
+		deadline = g.next
 	}
+	if d := deadline.Sub(now); d > 0 {
+		return d
+	}
+	g.next = now.Add(interval)
+	return 0
 }
 func retryAfter(resp *http.Response, fallback time.Duration) time.Duration {
 	d := fallback
@@ -212,32 +201,6 @@ func uploadOnce(client *http.Client, api, path, hash string) (string, time.Durat
 	return "", 0, errors.New(details)
 }
 
-// Keep the original helper for existing tests and the bounded 429 retry policy.
-func (a *App) upload(path, hash string) (string, error) {
-	u, _, e := a.uploadWithOptions(path, hash, nil, 0)
-	return u, e
-}
-func (a *App) uploadWithOptions(path, hash string, stop <-chan struct{}, interval time.Duration) (string, time.Time, error) {
-	var started time.Time
-	for i := 0; i < 3; i++ {
-		if e := a.gate.acquire(stop, interval); e != nil {
-			return "", started, e
-		}
-		started = time.Now()
-		u, d, e := uploadOnce(a.client, a.api, path, hash)
-		if d == 0 {
-			return u, started, e
-		}
-		a.gate.delay(d)
-		if d > 120*time.Second {
-			return "", started, &uploadIssue{message: fmt.Sprintf("HTTP 429; \u9650\u6d41\uff0c\u8bf7\u81f3\u5c11\u7b49\u5f85 %s", d.Round(time.Second)), transient: true, stop: true, retryAfter: d}
-		}
-		if i == 2 {
-			return "", started, &uploadIssue{message: "HTTP 429; \u8fde\u7eed\u9650\u6d41 3 \u6b21\uff0c\u5df2\u6682\u505c\u961f\u5217", transient: true, stop: true, retryAfter: d}
-		}
-	}
-	return "", started, errors.New("unexpected upload state")
-}
 func (a *App) pauseLocked(reason string) {
 	if !a.running {
 		return
@@ -327,137 +290,212 @@ func (a *App) startConfigured(hash string, workers int, paths []string, interval
 	a.pauseReason = ""
 	a.stop = make(chan struct{})
 	a.consecutive = 0
-	a.lastFailure = time.Time{}
+	a.recovering = a.gate.remaining() > 0
 	a.message = "\u4e0a\u4f20\u4e2d\uff1b\u6682\u505c\u4f1a\u7b49\u5f85\u5df2\u53d1\u51fa\u7684\u8bf7\u6c42\u5b8c\u6210"
 	root := a.p.Root
 	go a.run(root, jobs, hash, workers, time.Duration(interval)*time.Second, a.stop)
 	return nil
 }
 
-// A failure wave includes requests already started before the first failure
-// imposed a cooldown. Count that wave once, but honor every explicit server delay.
-// Caller holds a.mu. A blocked, unsent request must not extend its own wait.
-func (a *App) observeTransientLocked(started time.Time, issue *uploadIssue) {
-	if started.IsZero() {
-		return
-	}
-	if issue.retryAfter > 0 {
-		a.gate.delay(issue.retryAfter)
-	}
-	if started.Before(a.lastFailure) {
-		return
-	}
-	a.consecutive++
-	level := a.consecutive - 1
-	if level > 2 {
-		level = 2
-	}
-	d := a.cooldownBase * time.Duration(1<<level)
-	// An exhausted explicit server limit already stopped dispatch. Keep its
-	// requested delay rather than layering another local cooldown on top.
-	if issue.stop && issue.retryAfter > 0 {
-		a.lastFailure = time.Now()
-		return
-	}
-	if issue.retryAfter > d {
-		d = issue.retryAfter
-	}
-	a.gate.delay(d)
-	a.lastFailure = time.Now()
-	a.message = fmt.Sprintf("检测到连续异常 %d 轮，共享冷却 %s，继续处理剩余图片", a.consecutive, d.Round(time.Second))
-	if a.consecutive >= 4 {
-		a.pauseLocked("连续异常，已自动暂停；请检查 Catbox 账户及网络")
-	}
+// A single scheduler owns all request admission, recovery and retry decisions.
+// Workers perform one HTTP request each. They cannot create or extend timers.
+const maxRecoveryWaves = 3
+
+type uploadJob struct {
+	item                *Item
+	attempts            int
+	oldStatus, oldError string
+	probe               bool
+}
+type uploadResult struct {
+	job        uploadJob
+	url        string
+	err        error
+	retryAfter time.Duration
+	finished   time.Time
 }
 
 func (a *App) run(root string, jobs []*Item, hash string, workers int, interval time.Duration, stop <-chan struct{}) {
-	var wg sync.WaitGroup
-	next := 0
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				a.mu.Lock()
-				if a.pause || next >= len(jobs) {
-					a.mu.Unlock()
-					return
-				}
-				it := jobs[next]
-				next++
-				oldStatus, oldError := it.Status, it.Error
-				it.Status = "uploading"
-				it.Error = ""
-				if err := a.saveLocked(); err != nil {
-					it.Status, it.Error = oldStatus, oldError
-					a.pauseLocked("\u4fdd\u5b58\u4efb\u52a1\u5931\u8d25\uff0c\u5df2\u6682\u505c: " + err.Error())
-					a.mu.Unlock()
-					return
-				}
-				a.mu.Unlock()
-				path := filepath.Join(root, filepath.FromSlash(it.Path))
-				var u string
-				var e error
-				var started time.Time
-				fi, stat := os.Stat(path)
-				if stat != nil {
-					e = stat
-				} else if fi.Size() != it.Size || fi.ModTime().UnixNano() != it.Mod {
-					e = errors.New("\u6587\u4ef6\u5df2\u4fee\u6539\uff0c\u8bf7\u91cd\u65b0\u626b\u63cf\u76ee\u5f55")
-				} else {
-					u, started, e = a.uploadWithOptions(path, hash, stop, interval)
-				}
-				a.mu.Lock()
-				if errors.Is(e, errPaused) {
-					it.Status, it.Error = oldStatus, oldError
-				} else if e != nil {
-					it.Status = "failed"
-					it.Error = e.Error()
-					var issue *uploadIssue
-					if errors.As(e, &issue) {
-						if issue.uncertain {
-							it.Status = "uncertain"
-						}
-						if issue.stop && started.IsZero() {
-							it.Status, it.Error = oldStatus, oldError
-						}
-						if issue.transient {
-							a.observeTransientLocked(started, issue)
-						}
-						if issue.stop {
-							a.pauseLocked(issue.message + "; \u961f\u5217\u5df2\u81ea\u52a8\u6682\u505c")
-						}
-					}
-					if oldStatus == "uncertain" {
-						it.Status = "uncertain"
-						if it.Error == "" {
-							it.Error = oldError
-						}
-					}
-				} else {
-					it.Status = "done"
-					it.URL = u
-					it.Error = ""
-					if !started.Before(a.lastFailure) {
-						a.consecutive = 0
-						if !a.pause {
-							a.message = "\u4e0a\u4f20\u5df2\u6062\u590d\uff0c\u7ee7\u7eed\u5904\u7406\u961f\u5217"
-						}
-					}
-				}
-				if err := a.saveLocked(); err != nil {
-					a.pauseLocked("\u4fdd\u5b58\u4efb\u52a1\u5931\u8d25\uff0c\u5df2\u505c\u6b62\u5206\u53d1: " + err.Error())
-				}
-				a.mu.Unlock()
-			}
-		}()
+	pending := make([]uploadJob, 0, len(jobs))
+	for _, it := range jobs {
+		pending = append(pending, uploadJob{item: it})
 	}
-	wg.Wait()
+	done := make(chan uploadResult, workers)
+	active := 0
+	waveOpen := false
+	var retries []uploadJob
+	// All fields shared with the UI are updated under a.mu. Local scheduler
+	// variables are accessed only by this goroutine.
+	finish := func(r uploadResult) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		active--
+		it := r.job.item
+		if r.err == nil {
+			it.Status, it.URL, it.Error = "done", r.url, ""
+			if r.job.probe {
+				a.recovering = false
+				waveOpen = false
+				if !a.pause {
+					a.message = fmt.Sprintf("恢复试传成功；已使用 %d/%d 次自动冷却，本轮剩余图片继续上传", a.consecutive, maxRecoveryWaves)
+				}
+			}
+		} else {
+			it.Status, it.Error = "failed", r.err.Error()
+			var issue *uploadIssue
+			if errors.As(r.err, &issue) {
+				if issue.uncertain {
+					it.Status = "uncertain"
+				}
+				d := issue.retryAfter
+				if r.retryAfter > d {
+					d = r.retryAfter
+				}
+				if d > 0 {
+					a.gate.observeDeadline(r.finished.Add(d), true)
+				}
+				if issue.stop || d > 120*time.Second {
+					a.pauseLocked(issue.message + "; 已自动暂停，请按服务端要求等待或检查账户")
+				} else if issue.transient {
+					// A late completion from an old in-flight batch joins its existing
+					// wave; even a successful old request cannot reopen the scheduler.
+					if !waveOpen && !a.pause {
+						waveOpen = true
+						a.recovering = true
+						if a.consecutive >= maxRecoveryWaves {
+							a.pauseLocked("本轮自动冷却次数已用完，队列已暂停；请检查 Catbox 服务及待确认图片")
+						} else {
+							a.consecutive++
+							// Fixed local cooldown, only once per wave. A server deadline may
+							// be longer; the effective wait is the maximum, not the sum.
+							a.gate.observeDeadline(r.finished.Add(a.cooldownBase), false)
+							a.message = fmt.Sprintf("异常冷却 %d/%d；等待现有请求结束后，仅试传一张", a.consecutive, maxRecoveryWaves)
+						}
+					}
+					// A known HTTP 429 rejection may be retried, after the shared gate.
+					// Ambiguous uploads are never automatically resent.
+					if r.retryAfter > 0 && !issue.uncertain && !a.pause {
+						if r.job.attempts >= 3 {
+							a.pauseLocked("HTTP 429 连续三次，已暂停，请等待后手动恢复")
+						} else {
+							retries = append(retries, r.job)
+						}
+					}
+				} else if r.job.probe {
+					// A definite file-specific failure does not prove service recovery.
+					// Keep single-request admission until a successful probe.
+					a.message = "试传未成功，继续单张检查剩余任务"
+				}
+			} else if r.job.probe {
+				a.message = "试传文件失败，继续单张检查剩余任务"
+			}
+			if r.job.oldStatus == "uncertain" {
+				it.Status = "uncertain"
+			}
+		}
+		if err := a.saveLocked(); err != nil {
+			a.pauseLocked("保存任务失败，已暂停: " + err.Error())
+		}
+	}
+	for {
+		// Consume completed responses before starting any new request.
+		select {
+		case r := <-done:
+			finish(r)
+			continue
+		default:
+		}
+		a.mu.Lock()
+		paused := a.pause
+		hasJobs := len(retries)+len(pending) > 0
+		if active == 0 && (paused || !hasJobs) {
+			a.mu.Unlock()
+			break
+		}
+		var delay time.Duration
+		waiting := false
+		if !paused && hasJobs && active < workers && (!a.recovering || active == 0) {
+			delay = a.gate.reserve(interval)
+			if delay > 120*time.Second {
+				a.pauseLocked(fmt.Sprintf("服务端冷却剩余 %s，队列已暂停", delay.Round(time.Second)))
+				a.mu.Unlock()
+				continue
+			}
+			if delay <= 0 {
+				var j uploadJob
+				if len(retries) > 0 {
+					j = retries[0]
+					retries = retries[1:]
+				} else {
+					j = pending[0]
+					pending = pending[1:]
+				}
+				it := j.item
+				j.oldStatus, j.oldError = it.Status, it.Error
+				j.attempts++
+				j.probe = a.recovering
+				if j.probe {
+					waveOpen = false
+					a.message = "冷却结束，正在单张试传，成功后恢复并发"
+				}
+				it.Status, it.Error = "uploading", ""
+				if err := a.saveLocked(); err != nil {
+					it.Status, it.Error = j.oldStatus, j.oldError
+					a.pauseLocked("保存任务失败，已暂停: " + err.Error())
+					a.mu.Unlock()
+					continue
+				}
+				active++
+				a.mu.Unlock()
+				go func(j uploadJob) {
+					it := j.item
+					path := filepath.Join(root, filepath.FromSlash(it.Path))
+					r := uploadResult{job: j}
+					fi, err := os.Stat(path)
+					if err != nil {
+						r.err = err
+					} else if fi.Size() != it.Size || fi.ModTime().UnixNano() != it.Mod {
+						r.err = errors.New("文件已修改，请重新扫描目录")
+					} else {
+						r.url, r.retryAfter, r.err = uploadOnce(a.client, a.api, path, hash)
+					}
+					r.finished = time.Now()
+					done <- r
+				}(j)
+				continue
+			}
+			waiting = true
+		}
+		a.mu.Unlock()
+		if paused {
+			finish(<-done)
+			continue
+		}
+		// Await either a request completion, a single absolute deadline, or pause.
+		// No polling loop is allowed to push the deadline forward.
+		var timer *time.Timer
+		var tick <-chan time.Time
+		if waiting {
+			timer = time.NewTimer(delay)
+			tick = timer.C
+		}
+		select {
+		case r := <-done:
+			finish(r)
+		case <-tick:
+		case <-stop:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	paused := a.pause
 	reason := a.pauseReason
 	a.running = false
+	a.recovering = false
 	a.pause = false
 	a.stop = nil
 	if e := a.saveLocked(); e != nil {

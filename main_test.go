@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,8 +148,7 @@ func TestOutputFormats(t *testing.T) {
 	}
 }
 func Test429ThenSuccess(t *testing.T) {
-	a, root := fixtureN(t, 1)
-	path := filepath.Join(root, filepath.FromSlash(a.p.Items[0].Path))
+	a, _ := fixtureN(t, 1)
 	var n atomic.Int32
 	var mu sync.Mutex
 	var first time.Time
@@ -168,9 +166,12 @@ func Test429ThenSuccess(t *testing.T) {
 		}
 		fmt.Fprint(w, "https://files.catbox.moe/abcdef.png")
 	})
-	u, e := a.upload(path, "account")
-	if e != nil || u != "https://files.catbox.moe/abcdef.png" || n.Load() != 2 {
-		t.Fatal(u, e, n.Load())
+	if e := a.start("account", 1, nil); e != nil {
+		t.Fatal(e)
+	}
+	waitDone(t, a)
+	if a.p.Items[0].URL != "https://files.catbox.moe/abcdef.png" || n.Load() != 2 || a.consecutive != 1 {
+		t.Fatal(a.p.Items[0], n.Load(), a.consecutive)
 	}
 }
 func TestHTTPAuthAndState(t *testing.T) {
@@ -362,7 +363,7 @@ func TestConsecutiveEmptyAutoPause(t *testing.T) {
 		t.Fatal(pending, uncertain)
 	}
 	mu.Lock()
-	for i, d := range []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond} {
+	for i, d := range []time.Duration{25 * time.Millisecond, 25 * time.Millisecond, 25 * time.Millisecond} {
 		if times[i+1].Sub(times[i]) < d {
 			t.Errorf("backoff %d missing", i)
 		}
@@ -438,33 +439,27 @@ func TestAuthenticationErrorStops(t *testing.T) {
 		t.Fatal(n.Load(), a.p.Items[0])
 	}
 }
-func TestGlobalIntervalAndCancellation(t *testing.T) {
+func TestGlobalIntervalReservation(t *testing.T) {
 	var g rateGate
-	stop := make(chan struct{})
-	var mu sync.Mutex
-	var times []time.Time
-	var wg sync.WaitGroup
+	if d := g.reserve(40 * time.Millisecond); d != 0 {
+		t.Fatal(d)
+	}
+	initial := g.next
 	for i := 0; i < 3; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if e := g.acquire(stop, 40*time.Millisecond); e != nil {
-				t.Error(e)
-				return
-			}
-			mu.Lock()
-			times = append(times, time.Now())
-			mu.Unlock()
-		}()
+		if d := g.reserve(40 * time.Millisecond); d <= 0 {
+			t.Fatal("missing interval", d)
+		}
+		if !g.next.Equal(initial) {
+			t.Fatal("reservation extended wait")
+		}
 	}
-	wg.Wait()
-	if len(times) != 3 || times[2].Sub(times[0]) < 75*time.Millisecond {
-		t.Fatal(times)
+	time.Sleep(45 * time.Millisecond)
+	if d := g.reserve(40 * time.Millisecond); d != 0 {
+		t.Fatal(d)
 	}
-	g.delay(time.Minute)
-	close(stop)
-	if e := g.acquire(stop, 0); !errors.Is(e, errPaused) {
-		t.Fatal(e)
+	g.observeDeadline(time.Now().Add(time.Minute), true)
+	if d := g.reserve(40 * time.Millisecond); d < 59*time.Second {
+		t.Fatal(d)
 	}
 }
 func TestLegacyStatusMigration(t *testing.T) {
@@ -519,7 +514,7 @@ func TestInvalidInterval(t *testing.T) {
 }
 
 func TestCooldownConfiguration(t *testing.T) {
-	if got := newApp(t.TempDir()).cooldownBase; got != 10*time.Second {
+	if got := newApp(t.TempDir()).cooldownBase; got != 5*time.Second {
 		t.Fatalf("default cooldown = %s", got)
 	}
 	a, _ := fixtureN(t, 1)
@@ -576,28 +571,18 @@ func TestConcurrentFailureWave(t *testing.T) {
 	}
 }
 
-func TestCooldownWaveRules(t *testing.T) {
-	a := newApp(t.TempDir())
-	a.cooldownBase = 10 * time.Second
-	old := time.Now().Add(-time.Second)
-	issue := &uploadIssue{transient: true, uncertain: true}
-	a.observeTransientLocked(old, issue)
-	deadline := a.gate.until
-	if a.consecutive != 1 || a.gate.remaining() != 10 {
-		t.Fatal(a.consecutive, a.gate.remaining())
+func TestAbsoluteCooldownDeadline(t *testing.T) {
+	var g rateGate
+	now := time.Now()
+	g.observeDeadline(now.Add(5*time.Second), false)
+	g.observeDeadline(now.Add(5*time.Second), false)
+	if !g.until.Equal(now.Add(5 * time.Second)) {
+		t.Fatal(g.until)
 	}
-	a.observeTransientLocked(old, issue)
-	a.observeTransientLocked(time.Time{}, issue)
-	if a.consecutive != 1 || !a.gate.until.Equal(deadline) {
-		t.Fatal("existing wave or unsent request extended delay")
-	}
-	a.observeTransientLocked(old, &uploadIssue{transient: true, retryAfter: 45 * time.Second})
-	if a.consecutive != 1 || a.gate.remaining() != 45 {
-		t.Fatal("explicit server delay not retained")
-	}
-	a.observeTransientLocked(time.Now(), issue)
-	if a.consecutive != 2 || a.gate.remaining() != 45 {
-		t.Fatal("shorter local cooldown overrode server delay")
+	g.observeDeadline(now.Add(45*time.Second), true)
+	g.observeDeadline(now.Add(5*time.Second), false)
+	if !g.until.Equal(now.Add(45*time.Second)) || g.serverRemaining() != 45 {
+		t.Fatal(g.until)
 	}
 }
 
@@ -619,5 +604,133 @@ func TestConfiguredCooldownHTTP(t *testing.T) {
 	waitDone(t, a)
 	if a.cooldownBase != 8*time.Second {
 		t.Fatal(a.cooldownBase)
+	}
+}
+
+func TestIntermittentFailuresHaveHardBudget(t *testing.T) {
+	a, _ := fixtureN(t, 20)
+	var n atomic.Int32
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) {
+		i := n.Add(1)
+		if i%2 == 0 {
+			fmt.Fprintf(w, "https://files.catbox.moe/abc%03d.png", i)
+		}
+	})
+	if e := a.start("hash", 1, nil); e != nil {
+		t.Fatal(e)
+	}
+	waitDone(t, a)
+	if n.Load() != 7 || a.consecutive != maxRecoveryWaves || a.pauseReason == "" {
+		t.Fatal(n.Load(), a.consecutive, a.pauseReason)
+	}
+	if a.gate.remaining() != 0 {
+		t.Fatal("fourth failure started an unnecessary cooldown")
+	}
+	for i, it := range a.p.Items {
+		if i >= 7 && it.Status != "pending" {
+			t.Fatal(it)
+		}
+	}
+}
+
+func TestRecoveryDrainsOldRequestsAndProbesOnce(t *testing.T) {
+	a, _ := fixtureN(t, 8)
+	a.cooldownBase = 30 * time.Millisecond
+	var n atomic.Int32
+	started := make(chan int, 10)
+	firstBatch := make(chan struct{})
+	releaseOld := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var oldOnce, probeOnce sync.Once
+	defer oldOnce.Do(func() { close(releaseOld) })
+	defer probeOnce.Do(func() { close(releaseProbe) })
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) {
+		i := int(n.Add(1))
+		started <- i
+		if i == 3 {
+			close(firstBatch)
+		}
+		if i <= 3 {
+			select {
+			case <-firstBatch:
+			case <-time.After(2 * time.Second):
+				return
+			}
+		}
+		if i == 1 {
+			return
+		}
+		if i <= 3 {
+			<-releaseOld
+			fmt.Fprintf(w, "https://files.catbox.moe/abc%03d.png", i)
+			return
+		}
+		if i == 4 {
+			<-releaseProbe
+		}
+		fmt.Fprintf(w, "https://files.catbox.moe/abc%03d.png", i)
+	})
+	if e := a.start("hash", 3, nil); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial workers")
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		a.mu.Lock()
+		recovering := a.recovering
+		a.mu.Unlock()
+		if recovering {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("did not enter recovery")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// Even after the local timer expires, wait for both old requests to finish.
+	time.Sleep(60 * time.Millisecond)
+	if n.Load() != 3 {
+		t.Fatal("dispatched before old requests drained", n.Load())
+	}
+	oldOnce.Do(func() { close(releaseOld) })
+	select {
+	case i := <-started:
+		if i != 4 {
+			t.Fatal(i)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no probe")
+	}
+	time.Sleep(40 * time.Millisecond)
+	if n.Load() != 4 {
+		t.Fatal("dispatched multiple recovery probes", n.Load())
+	}
+	probeOnce.Do(func() { close(releaseProbe) })
+	waitDone(t, a)
+	if n.Load() != 8 || a.consecutive != 1 {
+		t.Fatal(n.Load(), a.consecutive)
+	}
+}
+
+func TestRepeated429StopsWithoutReapplyingDeadline(t *testing.T) {
+	a, _ := fixtureN(t, 4)
+	var n atomic.Int32
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(429)
+	})
+	if e := a.start("hash", 1, nil); e != nil {
+		t.Fatal(e)
+	}
+	waitDone(t, a)
+	if n.Load() != 3 || a.p.Items[0].Status != "failed" || a.p.Items[1].Status != "pending" || a.gate.remaining() > 2 || a.gate.serverRemaining() > 2 {
+		t.Fatal(n.Load(), a.p.Items[0], a.gate.remaining(), a.gate.serverRemaining())
 	}
 }
