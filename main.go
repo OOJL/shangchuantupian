@@ -33,7 +33,7 @@ import (
 var assets embed.FS
 
 const endpoint = "https://catbox.moe/user/api.php"
-const version = "3.2.0"
+const version = "3.3.0"
 const maxFile = 200_000_000
 
 var linkRE = regexp.MustCompile(`^https://files\.catbox\.moe/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$`)
@@ -580,7 +580,7 @@ func results(p Project) (map[string][]Entry, map[string]string, map[string]strin
 	groups := map[string][]Entry{}
 	mapping := map[string]string{}
 	seen := map[string]bool{}
-	var links, files, grouped, macros, rawIDs, categoryLinks, categoryIDs strings.Builder
+	var links, files, grouped, macros, rawIDs, categoryLinks, categoryIDs, categoryNames strings.Builder
 	for _, it := range p.Items {
 		if it.Status != "done" || !linkRE.MatchString(it.URL) {
 			continue
@@ -602,6 +602,9 @@ func results(p Project) (map[string][]Entry, map[string]string, map[string]strin
 			id = fmt.Sprintf("%s_%d", base, n)
 		}
 		mapping[id] = it.URL
+		if _, exists := groups[it.Category]; !exists {
+			categoryNames.WriteString(it.Category + "\n")
+		}
 		groups[it.Category] = append(groups[it.Category], Entry{id, it.URL, it.Filename, it.Path})
 	}
 	cats := []string{}
@@ -619,7 +622,7 @@ func results(p Project) (map[string][]Entry, map[string]string, map[string]strin
 		grouped.WriteString("\n")
 		macros.WriteString(cat + ":{{" + strings.Join(ids, "::") + "}}\n\n")
 	}
-	return groups, mapping, map[string]string{"links.txt": links.String(), "mapping.txt": files.String(), "grouped_links.txt": grouped.String(), "sillytavern_macros.txt": macros.String(), "ids.txt": rawIDs.String(), "category_links.txt": categoryLinks.String(), "category_ids.txt": categoryIDs.String()}
+	return groups, mapping, map[string]string{"links.txt": links.String(), "mapping.txt": files.String(), "grouped_links.txt": grouped.String(), "sillytavern_macros.txt": macros.String(), "ids.txt": rawIDs.String(), "category_links.txt": categoryLinks.String(), "category_ids.txt": categoryIDs.String(), "category_names.txt": categoryNames.String()}
 }
 func (a *App) exportLocked() error {
 	if a.p.Root == "" {
