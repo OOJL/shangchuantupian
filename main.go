@@ -33,7 +33,7 @@ import (
 var assets embed.FS
 
 const endpoint = "https://catbox.moe/user/api.php"
-const version = "3.1.0"
+const version = "3.2.0"
 const maxFile = 200_000_000
 
 var linkRE = regexp.MustCompile(`^https://files\.catbox\.moe/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$`)
@@ -58,6 +58,7 @@ type App struct {
 	mu      sync.Mutex
 	data    string
 	p       Project
+	history map[string]*Item // inactive records retained when importing a subset
 	running bool
 	pause   bool
 	message string
@@ -133,7 +134,40 @@ func (a *App) saveLocked() error {
 	if a.p.Root == "" {
 		return nil
 	}
-	return writeJSON(a.statePath(a.p.Root), a.p)
+	p := a.p
+	if len(a.history) != 0 {
+		p.Items = append([]*Item(nil), p.Items...)
+		seen := make(map[string]bool, len(p.Items))
+		for _, it := range p.Items {
+			seen[it.Path] = true
+		}
+		for path, it := range a.history {
+			if !seen[path] {
+				p.Items = append(p.Items, it)
+			}
+		}
+		sort.Slice(p.Items, func(i, j int) bool { return p.Items[i].Path < p.Items[j].Path })
+	}
+	return writeJSON(a.statePath(p.Root), p)
+}
+func canonicalPath(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	// Explorer's Copy as path may include surrounding quotes.
+	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		path = path[1 : len(path)-1]
+	}
+	if path == "" {
+		return "", errors.New("请选择文件夹或图片")
+	}
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(p)
+}
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 func (a *App) scan(root string) error {
 	a.mu.Lock()
@@ -141,14 +175,7 @@ func (a *App) scan(root string) error {
 	if a.running {
 		return errors.New("请先暂停上传")
 	}
-	if strings.TrimSpace(root) == "" {
-		return errors.New("请选择目录")
-	}
-	root, err := filepath.Abs(strings.TrimSpace(root))
-	if err != nil {
-		return err
-	}
-	root, err = filepath.EvalSymlinks(root)
+	root, err := canonicalPath(root)
 	if err != nil {
 		return err
 	}
@@ -159,6 +186,67 @@ func (a *App) scan(root string) error {
 	if !info.IsDir() {
 		return errors.New("请选择文件夹")
 	}
+	return a.scanLocked(root, []string{root}, false, true)
+}
+
+// importPaths imports only the dropped files and folders. Drops within the
+// current task append to it; a different directory starts a new task.
+func (a *App) importPaths(paths []string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running {
+		return errors.New("请先暂停上传，再拖入文件")
+	}
+	if len(paths) == 0 {
+		return errors.New("没有收到文件")
+	}
+	var inputs []string
+	var root string
+	appendCurrent := a.p.Root != ""
+	for _, raw := range paths {
+		path, err := canonicalPath(raw)
+		if err != nil {
+			return err
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() && (!fi.Mode().IsRegular() || !extensions[strings.ToLower(filepath.Ext(path))]) {
+			continue
+		}
+		if fi.IsDir() && filepath.Base(path) == "_catbox_exports" {
+			continue
+		}
+		inputs = append(inputs, path)
+		if !within(a.p.Root, path) {
+			appendCurrent = false
+		}
+		dir := path
+		if !fi.IsDir() {
+			dir = filepath.Dir(path)
+		}
+		if root == "" {
+			root = dir
+			continue
+		}
+		for !within(root, dir) {
+			parent := filepath.Dir(root)
+			if parent == root {
+				return errors.New("请分批拖入不同磁盘的文件或文件夹")
+			}
+			root = parent
+		}
+	}
+	if len(inputs) == 0 {
+		return errors.New("没有支持的图片或文件夹")
+	}
+	if appendCurrent {
+		root = a.p.Root
+	}
+	return a.scanLocked(root, inputs, appendCurrent, false)
+}
+func (a *App) scanLocked(root string, inputs []string, appendCurrent, full bool) error {
 	p := Project{Root: root, Items: []*Item{}}
 	prior := Project{}
 	b, err := os.ReadFile(a.statePath(root))
@@ -174,7 +262,14 @@ func (a *App) scan(root string) error {
 		old[it.Path] = it
 	}
 	p.Account = prior.Account
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, e error) error {
+	seen := map[string]*Item{}
+	if appendCurrent {
+		for _, it := range a.p.Items {
+			seen[it.Path] = it
+		}
+	}
+	found := 0
+	visit := func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -210,20 +305,37 @@ func (a *App) scan(root string) error {
 				it.Error = prev.Error
 			}
 		}
-		p.Items = append(p.Items, it)
+		seen[rel] = it
+		found++
 		return nil
-	})
-	if err != nil {
-		return err
+	}
+	for _, path := range inputs {
+		if !within(root, path) {
+			return errors.New("文件不在任务目录内")
+		}
+		if err = filepath.WalkDir(path, visit); err != nil {
+			return err
+		}
+	}
+	if !full && found == 0 {
+		return errors.New("拖入的目录没有可识别的图片")
+	}
+	for _, it := range seen {
+		p.Items = append(p.Items, it)
 	}
 	sort.Slice(p.Items, func(i, j int) bool { return p.Items[i].Path < p.Items[j].Path })
-	oldP := a.p
+	oldP, oldHistory := a.p, a.history
 	a.p = p
+	if full {
+		a.history = nil
+	} else {
+		a.history = old
+	}
 	if err = a.saveLocked(); err != nil {
-		a.p = oldP
+		a.p, a.history = oldP, oldHistory
 		return err
 	}
-	a.message = fmt.Sprintf("已扫描 %d 张图片，历史成功记录自动保留", len(p.Items))
+	a.message = fmt.Sprintf("已导入 %d 张图片（当前任务 %d 张），历史成功记录自动保留", found, len(p.Items))
 	return nil
 }
 func (a *App) setCategory(paths []string, cat string) error {
@@ -597,11 +709,13 @@ func makeHandler(a *App, host, token string, quit func(), last *atomic.Int64) ht
 		switch r.URL.Path {
 		case "/api/pick":
 			var p string
-			p, e = pickFolder()
+			p, e = pickFolder(a)
 			if e == nil {
 				reply(w, map[string]string{"path": p})
 				return
 			}
+		case "/api/drop-window":
+			e = showDropWindow(a)
 		case "/api/scan":
 			var q struct{ Root string }
 			if e = decode(w, r, &q); e == nil {
@@ -709,6 +823,12 @@ func main() {
 	if e = openBrowser(url); e != nil {
 		log.Print(e)
 	}
+	// The native drop target accepts Explorer paths without copying the images.
+	go func() {
+		if err := showDropWindow(a); err != nil {
+			log.Print(err)
+		}
+	}()
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()

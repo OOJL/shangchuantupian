@@ -195,3 +195,113 @@ func TestFourOutputFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestDropNestedAndSelection(t *testing.T) {
+	root := t.TempDir()
+	files := []string{"outer/a.png", "outer/inner/b.png", "other/c.png", "other/ignored.txt"}
+	for _, rel := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(rel), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newApp(t.TempDir())
+	// Multiple folders use the common root and recurse into nested categories.
+	if err := a.importPaths([]string{filepath.Join(root, "outer"), filepath.Join(root, "other")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.p.Items) != 3 || a.p.Root != root {
+		t.Fatalf("unexpected task: %+v", a.p)
+	}
+	got := map[string]string{}
+	for _, it := range a.p.Items {
+		got[it.Path] = it.Category
+	}
+	if got["outer/a.png"] != "outer" || got["outer/inner/b.png"] != "inner" || got["other/c.png"] != "other" {
+		t.Fatal(got)
+	}
+	// Duplicate drops are not duplicate uploads.
+	if err := a.importPaths([]string{filepath.Join(root, "outer", "a.png"), filepath.Join(root, "outer")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.p.Items) != 3 {
+		t.Fatal("duplicate entries")
+	}
+	a.p.Account = fingerprint("test-hash")
+	for _, it := range a.p.Items {
+		it.URL = "https://files.catbox.moe/abc123.png"
+		it.Status = "done"
+	}
+	if err := a.saveLocked(); err != nil {
+		t.Fatal(err)
+	}
+	// Partial import must neither scan unselected siblings nor discard history.
+	b := newApp(a.data)
+	if err := b.importPaths([]string{filepath.Join(root, "outer", "a.png"), filepath.Join(root, "other", "c.png")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.p.Items) != 2 || b.p.Account != a.p.Account {
+		t.Fatalf("unexpected subset: %+v", b.p)
+	}
+	for _, it := range b.p.Items {
+		if it.Status != "done" {
+			t.Fatal("resume lost", it)
+		}
+	}
+	c := newApp(a.data)
+	if err := c.scan(root); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.p.Items) != 3 {
+		t.Fatal("history lost")
+	}
+	for _, it := range c.p.Items {
+		if it.Status != "done" {
+			t.Fatal("subset destroyed history", it)
+		}
+	}
+	// New drops from another root replace the displayed task only.
+	if err := c.importPaths([]string{filepath.Join(root, "outer", "a.png")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.p.Items) != 3 {
+		t.Fatal("append lost old items")
+	}
+	if err := c.importPaths([]string{filepath.Join(root, "other", "ignored.txt")}); err == nil {
+		t.Fatal("non-image accepted")
+	}
+	c.running = true
+	if err := c.importPaths([]string{root}); err == nil {
+		t.Fatal("import during upload accepted")
+	}
+}
+func TestQuotedRootAndFileOnly(t *testing.T) {
+	root := t.TempDir()
+	for _, n := range []string{"a.png", "b.png"} {
+		if err := os.WriteFile(filepath.Join(root, n), []byte(n), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newApp(t.TempDir())
+	if err := a.importPaths([]string{filepath.Join(root, "a.png")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.p.Items) != 1 || a.p.Items[0].Filename != "a.png" {
+		t.Fatal("individual drop scanned unrelated files")
+	}
+	if err := a.importPaths([]string{filepath.Join(root, "b.png")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.p.Items) != 2 {
+		t.Fatal("append did not add file")
+	}
+	if err := a.scan(`"` + root + `"`); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.p.Items) != 2 {
+		t.Fatal("quoted root failed")
+	}
+}
