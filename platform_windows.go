@@ -84,9 +84,6 @@ func setTitle(hwnd uintptr, s string) {
 	pSetWindowText.Call(hwnd, uintptr(unsafe.Pointer(p)))
 	runtime.KeepAlive(p)
 }
-
-// Single native window, owned by a locked Windows GUI thread. Closing hides it.
-// It accepts Explorer's CF_HDROP paths, not file contents.
 func showDropWindow(a *App) error {
 	native.mu.Lock()
 	defer native.mu.Unlock()
@@ -104,7 +101,7 @@ func showDropWindow(a *App) error {
 		native.hwnd = r.hwnd
 	}
 	if ok, _, e := pPostMessage.Call(native.hwnd, wmShow, 0, 0); ok == 0 {
-		return fmt.Errorf("无法显示拖拽窗口：%v", e)
+		return fmt.Errorf("\u65e0\u6cd5\u663e\u793a\u62d6\u62fd\u7a97\u53e3\uff1a%v", e)
 	}
 	return nil
 }
@@ -117,17 +114,16 @@ func dropLoop(ready chan struct {
 	instance, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
 	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
 	className := utf16Ptr("CatboxBatchManagerDrop32")
-	title := utf16Ptr("Catbox 图片拖拽导入")
+	title := utf16Ptr("Catbox \u56fe\u7247\u62d6\u62fd\u5bfc\u5165")
 	wc := winClass{Proc: syscall.NewCallback(dropProc), Instance: instance, Cursor: cursor, Background: 6, Name: uintptr(unsafe.Pointer(className))}
 	atom, _, e := user32.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&wc)))
 	if atom == 0 {
 		ready <- struct {
 			hwnd uintptr
 			err  error
-		}{0, fmt.Errorf("无法注册拖拽窗口：%v", e)}
+		}{0, fmt.Errorf("\u65e0\u6cd5\u6ce8\u518c\u62d6\u62fd\u7a97\u53e3\uff1a%v", e)}
 		return
 	}
-	// WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES; caption + close button.
 	hwnd, _, e := user32.NewProc("CreateWindowExW").Call(0x98, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(title)), 0x00CA0000, 0x80000000, 0x80000000, 440, 175, 0, 0, instance, 0)
 	runtime.KeepAlive(className)
 	runtime.KeepAlive(title)
@@ -135,7 +131,7 @@ func dropLoop(ready chan struct {
 		ready <- struct {
 			hwnd uintptr
 			err  error
-		}{0, fmt.Errorf("无法创建拖拽窗口：%v", e)}
+		}{0, fmt.Errorf("\u65e0\u6cd5\u521b\u5efa\u62d6\u62fd\u7a97\u53e3\uff1a%v", e)}
 		return
 	}
 	shell32.NewProc("DragAcceptFiles").Call(hwnd, 1)
@@ -174,7 +170,7 @@ func dropProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		font, _, _ := gdi32.NewProc("GetStockObject").Call(17)
 		old, _, _ := gdi32.NewProc("SelectObject").Call(dc, font)
 		gdi32.NewProc("SetBkMode").Call(dc, 1)
-		label := utf16Ptr("把图片或整个文件夹拖到这里\n支持多选、递归分类，无需复制原文件\n导入后在浏览器中检查分类并开始上传")
+		label := utf16Ptr("\u628a\u56fe\u7247\u6216\u6574\u4e2a\u6587\u4ef6\u5939\u62d6\u5230\u8fd9\u91cc\n\u652f\u6301\u591a\u9009\u3001\u9012\u5f52\u5206\u7c7b\uff0c\u65e0\u9700\u590d\u5236\u539f\u6587\u4ef6\n\u5bfc\u5165\u540e\u5728\u6d4f\u89c8\u5668\u4e2d\u68c0\u67e5\u5206\u7c7b\u5e76\u5f00\u59cb\u4e0a\u4f20")
 		user32.NewProc("DrawTextW").Call(dc, uintptr(unsafe.Pointer(label)), ^uintptr(0), uintptr(unsafe.Pointer(&r)), 0x11)
 		if old != 0 {
 			gdi32.NewProc("SelectObject").Call(dc, old)
@@ -197,17 +193,17 @@ func dropProc(hwnd, msg, wparam, lparam uintptr) uintptr {
 		if !importing.CompareAndSwap(false, true) {
 			return 0
 		}
-		setTitle(hwnd, "Catbox - 正在读取图片目录...")
+		setTitle(hwnd, "Catbox - \u6b63\u5728\u8bfb\u53d6\u56fe\u7247\u76ee\u5f55...")
 		go func() {
 			defer importing.Store(false)
 			a := native.app
 			if err := a.importPaths(paths); err != nil {
 				a.mu.Lock()
-				a.message = "拖拽导入失败：" + err.Error()
+				a.message = "\u62d6\u62fd\u5bfc\u5165\u5931\u8d25\uff1a" + err.Error()
 				a.mu.Unlock()
-				setTitle(hwnd, "Catbox - 导入失败，请查看浏览器提示")
+				setTitle(hwnd, "Catbox - \u5bfc\u5165\u5931\u8d25\uff0c\u8bf7\u67e5\u770b\u6d4f\u89c8\u5668\u63d0\u793a")
 			} else {
-				setTitle(hwnd, "Catbox - 导入成功，可继续拖入")
+				setTitle(hwnd, "Catbox - \u5bfc\u5165\u6210\u529f\uff0c\u53ef\u7ee7\u7eed\u62d6\u5165")
 			}
 		}()
 		return 0
@@ -245,15 +241,12 @@ func pickFolder(a *App) (string, error) {
 	pickRequests <- ch
 	if ok, _, e := pPostMessage.Call(hwnd, wmPick, 0, 0); ok == 0 {
 		<-pickRequests
-		return "", fmt.Errorf("无法打开目录选择器：%v", e)
+		return "", fmt.Errorf("\u65e0\u6cd5\u6253\u5f00\u76ee\u5f55\u9009\u62e9\u5668\uff1a%v", e)
 	}
 	r := <-ch
 	return r.path, r.err
 }
 
-// IFileOpenDialog with FOS_PICKFOLDERS: native modern Windows dialog.
-// No PowerShell, no .NET, no shell script, and an owned topmost window.
-//
 //go:uintptrescapes
 func comCall(object uintptr, index int, args ...uintptr) uintptr {
 	vtable := *(*uintptr)(unsafe.Pointer(object))
@@ -266,7 +259,7 @@ func failed(hr uintptr) bool { return int32(hr) < 0 }
 func nativeFolderDialog(owner uintptr) (string, error) {
 	hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 6)
 	if failed(hr) {
-		return "", fmt.Errorf("Windows 目录选择器初始化失败 (0x%08X)", uint32(hr))
+		return "", fmt.Errorf("Windows \u76ee\u5f55\u9009\u62e9\u5668\u521d\u59cb\u5316\u5931\u8d25 (0x%08X)", uint32(hr))
 	}
 	defer ole32.NewProc("CoUninitialize").Call()
 	clsid := syscall.GUID{Data1: 0xDC1C5A9C, Data2: 0xE88A, Data3: 0x4DDE, Data4: [8]byte{0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7}}
@@ -274,32 +267,32 @@ func nativeFolderDialog(owner uintptr) (string, error) {
 	var dlg uintptr
 	hr, _, _ = ole32.NewProc("CoCreateInstance").Call(uintptr(unsafe.Pointer(&clsid)), 0, 1, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&dlg)))
 	if failed(hr) || dlg == 0 {
-		return "", fmt.Errorf("无法创建 Windows 目录选择器 (0x%08X)，也可拖拽或粘贴路径", uint32(hr))
+		return "", fmt.Errorf("\u65e0\u6cd5\u521b\u5efa Windows \u76ee\u5f55\u9009\u62e9\u5668 (0x%08X)", uint32(hr))
 	}
 	defer comCall(dlg, 2)
 	var flags uint32
 	if hr = comCall(dlg, 10, uintptr(unsafe.Pointer(&flags))); failed(hr) {
-		return "", errors.New("读取目录选择器设置失败")
+		return "", errors.New("\u8bfb\u53d6\u76ee\u5f55\u9009\u62e9\u5668\u8bbe\u7f6e\u5931\u8d25")
 	}
 	if hr = comCall(dlg, 9, uintptr(flags|0x20|0x40|0x800)); failed(hr) {
-		return "", errors.New("设置目录选择器失败")
+		return "", errors.New("\u8bbe\u7f6e\u76ee\u5f55\u9009\u62e9\u5668\u5931\u8d25")
 	}
-	title := utf16Ptr("选择角色图片总文件夹")
+	title := utf16Ptr("\u9009\u62e9\u89d2\u8272\u56fe\u7247\u603b\u6587\u4ef6\u5939")
 	comCall(dlg, 17, uintptr(unsafe.Pointer(title)))
 	runtime.KeepAlive(title)
 	if hr = comCall(dlg, 3, owner); uint32(hr) == 0x800704C7 {
 		return "", nil
 	} else if failed(hr) {
-		return "", fmt.Errorf("打开目录选择器失败 (0x%08X)", uint32(hr))
+		return "", fmt.Errorf("\u6253\u5f00\u76ee\u5f55\u9009\u62e9\u5668\u5931\u8d25 (0x%08X)", uint32(hr))
 	}
 	var item uintptr
 	if hr = comCall(dlg, 20, uintptr(unsafe.Pointer(&item))); failed(hr) || item == 0 {
-		return "", errors.New("读取所选文件夹失败")
+		return "", errors.New("\u8bfb\u53d6\u6240\u9009\u6587\u4ef6\u5939\u5931\u8d25")
 	}
 	defer comCall(item, 2)
 	var name *uint16
 	if hr = comCall(item, 5, 0x80058000, uintptr(unsafe.Pointer(&name))); failed(hr) || name == nil {
-		return "", errors.New("读取文件夹路径失败")
+		return "", errors.New("\u8bfb\u53d6\u6587\u4ef6\u5939\u8def\u5f84\u5931\u8d25")
 	}
 	defer ole32.NewProc("CoTaskMemFree").Call(uintptr(unsafe.Pointer(name)))
 	var chars []uint16
