@@ -187,7 +187,7 @@ func TestHTTPAuthAndState(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	var data map[string]any
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data["items"].([]any)) != 2 || data["version"] != "3.4.0" {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data["items"].([]any)) != 2 || data["version"] != version {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	r.Header.Set("Origin", "https://other.example")
@@ -515,5 +515,109 @@ func TestInvalidInterval(t *testing.T) {
 		if e := a.startWithOptions("hash", 1, nil, i, false); e == nil {
 			t.Fatal("invalid interval accepted")
 		}
+	}
+}
+
+func TestCooldownConfiguration(t *testing.T) {
+	if got := newApp(t.TempDir()).cooldownBase; got != 10*time.Second {
+		t.Fatalf("default cooldown = %s", got)
+	}
+	a, _ := fixtureN(t, 1)
+	for _, n := range []int{0, 4, 31} {
+		if e := a.startConfigured("hash", 1, nil, 0, false, &n); e == nil {
+			t.Fatal("accepted invalid cooldown base", n)
+		}
+	}
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "https://files.catbox.moe/abcdef.png")
+	})
+	n := 5
+	if e := a.startConfigured("hash", 1, nil, 0, false, &n); e != nil {
+		t.Fatal(e)
+	}
+	waitDone(t, a)
+	if a.cooldownBase != 5*time.Second || a.p.Items[0].Status != "done" {
+		t.Fatal(a.cooldownBase, a.p.Items[0])
+	}
+}
+
+func TestConcurrentFailureWave(t *testing.T) {
+	a, _ := fixtureN(t, 3)
+	a.cooldownBase = time.Second
+	var n atomic.Int32
+	ready := make(chan struct{})
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) {
+		i := n.Add(1)
+		if i == 3 {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-time.After(3 * time.Second):
+			t.Error("workers did not overlap")
+		}
+		// Empty response, except one worker requesting a longer cooldown.
+		if i == 2 {
+			w.Header().Set("Retry-After", "15")
+			w.WriteHeader(503)
+		}
+	})
+	if e := a.start("hash", 3, nil); e != nil {
+		t.Fatal(e)
+	}
+	waitDone(t, a)
+	if n.Load() != 3 || a.consecutive != 1 || a.gate.remaining() < 14 || a.gate.remaining() > 15 {
+		t.Fatalf("requests=%d waves=%d remaining=%d", n.Load(), a.consecutive, a.gate.remaining())
+	}
+	for _, it := range a.p.Items {
+		if it.Status != "uncertain" {
+			t.Fatal(it)
+		}
+	}
+}
+
+func TestCooldownWaveRules(t *testing.T) {
+	a := newApp(t.TempDir())
+	a.cooldownBase = 10 * time.Second
+	old := time.Now().Add(-time.Second)
+	issue := &uploadIssue{transient: true, uncertain: true}
+	a.observeTransientLocked(old, issue)
+	deadline := a.gate.until
+	if a.consecutive != 1 || a.gate.remaining() != 10 {
+		t.Fatal(a.consecutive, a.gate.remaining())
+	}
+	a.observeTransientLocked(old, issue)
+	a.observeTransientLocked(time.Time{}, issue)
+	if a.consecutive != 1 || !a.gate.until.Equal(deadline) {
+		t.Fatal("existing wave or unsent request extended delay")
+	}
+	a.observeTransientLocked(old, &uploadIssue{transient: true, retryAfter: 45 * time.Second})
+	if a.consecutive != 1 || a.gate.remaining() != 45 {
+		t.Fatal("explicit server delay not retained")
+	}
+	a.observeTransientLocked(time.Now(), issue)
+	if a.consecutive != 2 || a.gate.remaining() != 45 {
+		t.Fatal("shorter local cooldown overrode server delay")
+	}
+}
+
+func TestConfiguredCooldownHTTP(t *testing.T) {
+	a, _ := fixtureN(t, 1)
+	mock(t, a, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "https://files.catbox.moe/abcdef.png") })
+	var last atomic.Int64
+	h := makeHandler(a, "127.0.0.1:1234", "secret", func() {}, &last)
+	for _, tc := range []struct{ base, code int }{{2, 400}, {8, 200}} {
+		body := fmt.Sprintf(`{"hash":"hash","workers":1,"interval":0,"cooldownBase":%d}`, tc.base)
+		r := httptest.NewRequest("POST", "http://127.0.0.1:1234/api/start", strings.NewReader(body))
+		r.Header.Set("X-Catbox-Session", "secret")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.code {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	waitDone(t, a)
+	if a.cooldownBase != 8*time.Second {
+		t.Fatal(a.cooldownBase)
 	}
 }
