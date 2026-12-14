@@ -257,6 +257,9 @@ func (a *App) start(hash string, workers int, paths []string) error {
 	return a.startWithOptions(hash, workers, paths, 0, false)
 }
 func (a *App) startWithOptions(hash string, workers int, paths []string, interval int, retryUncertain bool) error {
+	return a.startConfigured(hash, workers, paths, interval, retryUncertain, nil)
+}
+func (a *App) startConfigured(hash string, workers int, paths []string, interval int, retryUncertain bool, cooldownBase *int) error {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
 		return errors.New("\u5fc5\u987b\u586b\u5199\u8d26\u6237 Userhash\uff0c\u4e0d\u5141\u8bb8\u533f\u540d\u4e0a\u4f20")
@@ -269,6 +272,9 @@ func (a *App) startWithOptions(hash string, workers int, paths []string, interva
 	}
 	if interval < 0 || interval > 10 {
 		return errors.New("\u4e0a\u4f20\u95f4\u9694\u987b\u4e3a 0-10 \u79d2")
+	}
+	if cooldownBase != nil && (*cooldownBase < 5 || *cooldownBase > 30) {
+		return errors.New("异常冷却基准须为 5-30 秒")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -313,6 +319,9 @@ func (a *App) startWithOptions(hash string, workers int, paths []string, interva
 		a.p.Account = prev
 		return e
 	}
+	if cooldownBase != nil {
+		a.cooldownBase = time.Duration(*cooldownBase) * time.Second
+	}
 	a.running = true
 	a.pause = false
 	a.pauseReason = ""
@@ -324,6 +333,43 @@ func (a *App) startWithOptions(hash string, workers int, paths []string, interva
 	go a.run(root, jobs, hash, workers, time.Duration(interval)*time.Second, a.stop)
 	return nil
 }
+
+// A failure wave includes requests already started before the first failure
+// imposed a cooldown. Count that wave once, but honor every explicit server delay.
+// Caller holds a.mu. A blocked, unsent request must not extend its own wait.
+func (a *App) observeTransientLocked(started time.Time, issue *uploadIssue) {
+	if started.IsZero() {
+		return
+	}
+	if issue.retryAfter > 0 {
+		a.gate.delay(issue.retryAfter)
+	}
+	if started.Before(a.lastFailure) {
+		return
+	}
+	a.consecutive++
+	level := a.consecutive - 1
+	if level > 2 {
+		level = 2
+	}
+	d := a.cooldownBase * time.Duration(1<<level)
+	// An exhausted explicit server limit already stopped dispatch. Keep its
+	// requested delay rather than layering another local cooldown on top.
+	if issue.stop && issue.retryAfter > 0 {
+		a.lastFailure = time.Now()
+		return
+	}
+	if issue.retryAfter > d {
+		d = issue.retryAfter
+	}
+	a.gate.delay(d)
+	a.lastFailure = time.Now()
+	a.message = fmt.Sprintf("检测到连续异常 %d 轮，共享冷却 %s，继续处理剩余图片", a.consecutive, d.Round(time.Second))
+	if a.consecutive >= 4 {
+		a.pauseLocked("连续异常，已自动暂停；请检查 Catbox 账户及网络")
+	}
+}
+
 func (a *App) run(root string, jobs []*Item, hash string, workers int, interval time.Duration, stop <-chan struct{}) {
 	var wg sync.WaitGroup
 	next := 0
@@ -376,21 +422,7 @@ func (a *App) run(root string, jobs []*Item, hash string, workers int, interval 
 							it.Status, it.Error = oldStatus, oldError
 						}
 						if issue.transient {
-							a.consecutive++
-							a.lastFailure = time.Now()
-							level := a.consecutive - 1
-							if level > 2 {
-								level = 2
-							}
-							d := a.cooldownBase * time.Duration(1<<level)
-							if issue.retryAfter > d {
-								d = issue.retryAfter
-							}
-							a.gate.delay(d)
-							a.message = fmt.Sprintf("\u68c0\u6d4b\u5230\u4e0a\u4f20\u5f02\u5e38 %d \u6b21\uff0c\u5171\u4eab\u51b7\u5374 %s\uff0c\u7ee7\u7eed\u5904\u7406\u5269\u4f59\u56fe\u7247", a.consecutive, d.Round(time.Second))
-							if a.consecutive >= 4 {
-								a.pauseLocked("\u8fde\u7eed\u5f02\u5e38\uff0c\u5df2\u81ea\u52a8\u6682\u505c\uff1b\u8bf7\u68c0\u67e5 Catbox \u8d26\u6237\u53ca\u7f51\u7edc")
-							}
+							a.observeTransientLocked(started, issue)
 						}
 						if issue.stop {
 							a.pauseLocked(issue.message + "; \u961f\u5217\u5df2\u81ea\u52a8\u6682\u505c")
