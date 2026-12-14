@@ -30,7 +30,7 @@ import (
 var assets embed.FS
 
 const endpoint = "https://catbox.moe/user/api.php"
-const version = "3.4.0"
+const version = "3.4.1"
 const maxFile = 200_000_000
 
 var linkRE = regexp.MustCompile(`^https://files\.catbox\.moe/[A-Za-z0-9_-]+\.[A-Za-z0-9]+$`)
@@ -66,14 +66,14 @@ type App struct {
 	pauseReason string
 	consecutive int
 	lastFailure time.Time
-	// Defaults can be shortened by tests; production uses 30/60/120 seconds.
+	// Local transient-error cooldown; configurable before a run.
 	cooldownBase time.Duration
 }
 
 func fingerprint(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 func category(path string) string { return filepath.Base(filepath.Dir(path)) }
 func newApp(data string) *App {
-	return &App{data: data, api: endpoint, cooldownBase: 30 * time.Second, client: &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &App{data: data, api: endpoint, cooldownBase: 10 * time.Second, client: &http.Client{Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (a *App) statePath(root string) string {
 	return filepath.Join(a.data, "projects", fingerprint(root)+".json")
@@ -508,13 +508,14 @@ func makeHandler(a *App, host, token string, quit func(), last *atomic.Int64) ht
 				Paths          []string
 				Interval       *int
 				RetryUncertain bool
+				CooldownBase   *int
 			}
 			if e = decode(w, r, &q); e == nil {
 				interval := 1
 				if q.Interval != nil {
 					interval = *q.Interval
 				}
-				e = a.startWithOptions(q.Hash, q.Workers, q.Paths, interval, q.RetryUncertain)
+				e = a.startConfigured(q.Hash, q.Workers, q.Paths, interval, q.RetryUncertain, q.CooldownBase)
 			}
 		case "/api/pause":
 			a.mu.Lock()
